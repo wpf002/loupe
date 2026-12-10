@@ -31,5 +31,10 @@
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "vitest": "5.1.0"
+  },
+  "pnpm": {
+    "overrides": {
+      "effect@3.20.0": "3.22.1"
+    }
   }
 }
