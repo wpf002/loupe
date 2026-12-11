@@ -420,7 +420,7 @@ def cleared_cookie() -> str:
     return f"{COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
 
 
-PASSED_ACCOUNT_STATUSES = frozenset({400, 401, 409, 429})
+PASSED_ACCOUNT_STATUSES = frozenset({400, 401, 403, 409, 429})
 
 
 def _account_error_status(status: int | None) -> HTTPStatus:

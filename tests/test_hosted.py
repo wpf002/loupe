@@ -46,6 +46,8 @@ class FakeAccounts:
     def create_account(self, email: str, password: str) -> SignedIn:
         if len(password) < MIN_PASSWORD_LENGTH:
             raise AccountError(f"Use at least {MIN_PASSWORD_LENGTH} characters")
+        if email.startswith("stranger@"):
+            raise AccountError("Sign-up is closed for this email", 403)
         if email in self.tokens.values():
             raise AccountError("Account exists", 409)
         token = f"token-{len(self.tokens)}"
@@ -165,6 +167,14 @@ def test_create_account_rejects_a_taken_email(hosted) -> None:
     assert status == HTTPStatus.CONFLICT
     assert "Set-Cookie" not in headers
     assert json.loads(body)["error"] == "Account exists"
+
+
+def test_create_account_passes_a_closed_sign_up_through(hosted) -> None:
+    port, _, _ = hosted
+    status, headers, body = _create(port, "stranger@example.com", PASSWORD)
+    assert status == HTTPStatus.FORBIDDEN
+    assert "Set-Cookie" not in headers
+    assert json.loads(body)["error"] == "Sign-up is closed for this email"
 
 
 def test_create_account_rejects_a_short_password(hosted) -> None:
