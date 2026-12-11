@@ -16,6 +16,8 @@ const app = buildApp({
   claude: anthropicGateway(config.anthropicApiKey),
   hasher: argon2Hasher,
   monthlyTokenCap: config.monthlyTokenCap,
+  globalMonthlyTokenCap: config.globalMonthlyTokenCap,
+  signupAllowlist: config.signupAllowlist,
   sessionDays: config.sessionDays,
   trustedProxyHops: config.trustedProxyHops,
 });
