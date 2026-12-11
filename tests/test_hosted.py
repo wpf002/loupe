@@ -12,10 +12,12 @@ import pytest
 from loupe.account import MIN_PASSWORD_LENGTH, AccountError, SignedIn, Usage
 from loupe.hosted import (
     COOKIE_NAME,
+    GIB,
     SIGN_IN_ATTEMPTS,
     HostedConfig,
     SessionGate,
     SharedEncoder,
+    SpaceGuard,
     Tenants,
     account_key,
     build_service,
@@ -35,15 +37,18 @@ class FakeAccounts:
         self.tokens: dict[str, str] = {}
         self.usage_calls = 0
         self.signed_out: list[str] = []
+        self.client_ips: list[str | None] = []
 
-    def sign_in(self, email: str, password: str) -> SignedIn:
+    def sign_in(self, email: str, password: str, client_ip: str | None = None) -> SignedIn:
+        self.client_ips.append(client_ip)
         if password != PASSWORD:
             raise AccountError("Wrong email or password", 401)
         token = f"token-{len(self.tokens)}"
         self.tokens[token] = email
         return SignedIn(token=token, email=email)
 
-    def create_account(self, email: str, password: str) -> SignedIn:
+    def create_account(self, email: str, password: str, client_ip: str | None = None) -> SignedIn:
+        self.client_ips.append(client_ip)
         if len(password) < MIN_PASSWORD_LENGTH:
             raise AccountError(f"Use at least {MIN_PASSWORD_LENGTH} characters")
         if email.startswith("stranger@"):
@@ -57,6 +62,18 @@ class FakeAccounts:
     def sign_out(self, token: str) -> None:
         self.signed_out.append(token)
         self.tokens.pop(token, None)
+
+    def sign_out_everywhere(self, token: str, client_ip: str | None = None) -> None:
+        email = self.tokens.get(token)
+        if email is None:
+            raise AccountError("Sign in again", 401)
+        for other in [key for key, value in self.tokens.items() if value == email]:
+            del self.tokens[other]
+
+    def delete_account(self, token: str, password: str, client_ip: str | None = None) -> None:
+        if password != PASSWORD:
+            raise AccountError("Wrong password", 403)
+        self.sign_out_everywhere(token)
 
     def usage(self, token: str) -> Usage:
         self.usage_calls += 1
@@ -373,3 +390,126 @@ def test_phone_items_must_be_valid(hosted) -> None:
     body = gzip.compress(b'{"items": [{"uuid": "nope", "media_type": "photo"}]}')
     status, _, _ = _call(port, "PUT", "/sync/v1/items", body, headers)
     assert status == HTTPStatus.BAD_REQUEST
+
+
+def _form(cookie: str) -> dict[str, str]:
+    return {"Cookie": cookie, "Content-Type": "application/json", "Origin": ORIGIN}
+
+
+def test_sign_in_passes_the_browser_address_to_the_server(hosted) -> None:
+    port, accounts, _ = hosted
+    _call(
+        port,
+        "POST",
+        "/auth/sign-in",
+        json.dumps({"email": "owner@example.com", "password": PASSWORD}).encode(),
+        {"Content-Type": "application/json", "Origin": ORIGIN, "X-Forwarded-For": "203.0.113.9"},
+    )
+    assert accounts.client_ips == ["203.0.113.9"]
+
+
+def test_sign_out_everywhere_ends_every_session(hosted) -> None:
+    port, _, _ = hosted
+    first = _cookie(_sign_in(port)[1])
+    second = _cookie(_sign_in(port)[1])
+    assert _call(port, "GET", "/api/setup", headers={"Cookie": second})[0] == HTTPStatus.OK
+    status, reply, _ = _call(port, "POST", "/auth/sign-out-everywhere", b"{}", _form(first))
+    assert status == HTTPStatus.OK
+    assert "Max-Age=0" in reply["Set-Cookie"]
+    for cookie in (first, second):
+        assert _call(port, "GET", "/api/setup", headers={"Cookie": cookie})[0] == HTTPStatus.UNAUTHORIZED
+
+
+def test_delete_account_needs_the_password_and_removes_the_folder(hosted) -> None:
+    port, accounts, root = hosted
+    cookie = _cookie(_sign_in(port)[1])
+    token = next(iter(accounts.tokens))
+    body = json.dumps({"brand": None, "pillars": CONFIG.model_dump(mode="json")}).encode()
+    sync = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    assert _call(port, "PUT", "/sync/v1/config", body, sync)[0] == HTTPStatus.OK
+    folder = root / "accounts" / account_key("owner@example.com")
+    assert folder.is_dir()
+
+    wrong = json.dumps({"password": "not the password"}).encode()
+    status, _, reply = _call(port, "POST", "/auth/delete-account", wrong, _form(cookie))
+    assert status == HTTPStatus.FORBIDDEN
+    assert json.loads(reply)["error"] == "Wrong password"
+    assert folder.is_dir()
+
+    right = json.dumps({"password": PASSWORD}).encode()
+    status, reply, _ = _call(port, "POST", "/auth/delete-account", right, _form(cookie))
+    assert status == HTTPStatus.OK
+    assert "Max-Age=0" in reply["Set-Cookie"]
+    assert not folder.exists()
+    assert _call(port, "GET", "/api/setup", headers={"Cookie": cookie})[0] == HTTPStatus.UNAUTHORIZED
+
+
+def test_delete_account_needs_the_site_origin(hosted) -> None:
+    port, _, root = hosted
+    cookie = _cookie(_sign_in(port)[1])
+    headers = {**_form(cookie), "Origin": "https://evil.test"}
+    body = json.dumps({"password": PASSWORD}).encode()
+    assert _call(port, "POST", "/auth/delete-account", body, headers)[0] == HTTPStatus.FORBIDDEN
+
+
+def test_gate_forgets_every_session_of_an_account() -> None:
+    accounts = FakeAccounts()
+    accounts.tokens.update({"a": "owner@example.com", "b": "owner@example.com", "c": "x@example.com"})
+    gate = SessionGate(accounts)  # type: ignore[arg-type]
+    for token in ("a", "b", "c"):
+        gate.email(token)
+    accounts.tokens.pop("a")
+    accounts.tokens.pop("b")
+    gate.forget_email("owner@example.com")
+    assert gate.email("a") is None
+    assert gate.email("b") is None
+    assert gate.email("c") == "x@example.com"
+
+
+def test_space_guard_enforces_the_account_quota(tmp_path: Path) -> None:
+    folder = tmp_path / "accounts" / "one"
+    folder.mkdir(parents=True)
+    (folder / "preview.jpg").write_bytes(b"x" * 600)
+    guard = SpaceGuard(tmp_path, quota_bytes=1000, min_free_bytes=0)
+    guard.check(folder, 300)
+    guard.added(folder, 300)
+    with pytest.raises(Exception, match="out of space"):
+        guard.check(folder, 200)
+
+
+def test_space_guard_keeps_the_volume_from_filling(tmp_path: Path) -> None:
+    guard = SpaceGuard(tmp_path, quota_bytes=None, min_free_bytes=10_000 * GIB)
+    with pytest.raises(Exception, match="server is out of space"):
+        guard.check(tmp_path, 1)
+
+
+def test_sync_upload_is_refused_when_the_volume_is_nearly_full(tmp_path: Path) -> None:
+    accounts = FakeAccounts()
+    accounts.tokens["abc"] = "owner@example.com"
+    config = HostedConfig(
+        root=tmp_path,
+        server_url="https://server.test",
+        public_host=PUBLIC_HOST,
+        port=8080,
+        min_free_gb=10_000,
+    )
+    service = build_service(config, SharedEncoder(lambda: None), accounts)  # type: ignore[arg-type]
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for_service(service))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        headers = {"Authorization": "Bearer abc", "Content-Type": "application/json"}
+        status, _, _ = _call(server.server_address[1], "PUT", "/sync/v1/config", b"{}", headers)
+        assert status == HTTPStatus.INSUFFICIENT_STORAGE
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_proxy_key_must_be_long() -> None:
+    base = {"LOUPE_SERVER_URL": "https://server.test", "LOUPE_PUBLIC_HOST": PUBLIC_HOST}
+    with pytest.raises(ValueError, match="LOUPE_WEB_PROXY_KEY"):
+        HostedConfig.from_env({**base, "LOUPE_WEB_PROXY_KEY": "short"})
+    config = HostedConfig.from_env({**base, "LOUPE_WEB_PROXY_KEY": "k" * 40})
+    assert config.proxy_key is not None
+    assert "k" * 40 not in repr(config)

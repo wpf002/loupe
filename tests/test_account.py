@@ -123,3 +123,27 @@ def test_proxy_client_uses_session_token_not_env_key(monkeypatch: pytest.MonkeyP
     assert str(client.base_url).rstrip("/") == SERVER
     assert client.api_key is None
     assert client.auth_headers == {"Authorization": f"Bearer {TOKEN}"}
+
+
+def test_loupe_web_vouches_for_the_browser_address(server: FakeServer) -> None:
+    client = AccountClient(SERVER, transport=server, proxy_key="k" * 40)
+    server.reply("POST", "/v1/sessions", 200, {"token": TOKEN, "email": "a@example.test"})
+    client.sign_in("a@example.test", "long enough password", client_ip="203.0.113.9")
+    headers = server.calls[-1][3]
+    assert headers["X-Loupe-Proxy-Key"] == "k" * 40
+    assert headers["X-Loupe-Client-IP"] == "203.0.113.9"
+    plain = AccountClient(SERVER, transport=server)
+    server.reply("POST", "/v1/sessions", 200, {"token": TOKEN, "email": "a@example.test"})
+    plain.sign_in("a@example.test", "long enough password", client_ip="203.0.113.9")
+    assert "X-Loupe-Proxy-Key" not in server.calls[-1][3]
+
+
+def test_delete_account_reports_a_wrong_password(server: FakeServer) -> None:
+    client = AccountClient(SERVER, transport=server)
+    server.reply("DELETE", "/v1/accounts", 403, _error("Wrong password"))
+    with pytest.raises(AccountError, match="Wrong password") as raised:
+        client.delete_account(TOKEN, "nope")
+    assert raised.value.status == 403
+    server.reply("DELETE", "/v1/sessions/all", 204, {})
+    client.sign_out_everywhere(TOKEN)
+    assert server.calls[-1][:2] == ("DELETE", SERVER + "/v1/sessions/all")

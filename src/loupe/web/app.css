@@ -433,3 +433,18 @@ input[type="range"] { width: 100%; accent-color: var(--accent); }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
+
+/* Hosted account menu */
+.account { position: relative; }
+.account summary { cursor: pointer; list-style: none; padding: var(--space-1) var(--space-2); border-radius: var(--radius-s, 6px); }
+.account summary::-webkit-details-marker { display: none; }
+.account summary:hover, .account[open] summary { color: var(--ink, inherit); background: var(--surface); }
+.account .menu {
+  position: absolute; right: 0; top: calc(100% + var(--space-2)); z-index: 10;
+  width: 280px; padding: var(--space-4); display: grid; gap: var(--space-3); box-shadow: var(--shadow);
+}
+.account .menu .button { width: 100%; justify-content: center; }
+.account .delete { display: grid; gap: var(--space-2); padding-top: var(--space-3); border-top: 1px solid var(--line); }
+.account .delete input { height: 36px; padding: 0 var(--space-3); border: 1px solid var(--line); border-radius: var(--radius-m, 8px); background: var(--paper, transparent); color: inherit; font: inherit; }
+.account .alert { margin: 0; }
+.button.danger { color: var(--warn); border-color: var(--warn); }

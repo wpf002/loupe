@@ -68,7 +68,7 @@ class AssetRecord:
 
 def uuid_from_local_id(local_id: str) -> str:
     uuid = local_id.split("/", 1)[0].upper()
-    if not _UUID_PATTERN.match(uuid):
+    if not _UUID_PATTERN.fullmatch(uuid):
         raise PhotoKitError("PhotoKit returned an identifier that is not a UUID")
     return uuid
 
@@ -86,7 +86,7 @@ def uuid_from_preview_ref(preview_path: str) -> str | None:
     if not preview_path.startswith(PREVIEW_SCHEME):
         return None
     uuid = preview_path[len(PREVIEW_SCHEME) :]
-    return uuid if _UUID_PATTERN.match(uuid) else None
+    return uuid if _UUID_PATTERN.fullmatch(uuid) else None
 
 
 def to_library_item(record: AssetRecord, albums: tuple[str, ...]) -> LibraryItem:
