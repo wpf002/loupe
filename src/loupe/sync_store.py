@@ -66,7 +66,7 @@ def _write_atomic(target: Path, body: bytes) -> None:
 
 
 def check_uuid(value: str) -> str:
-    if not UUID_PATTERN.match(value):
+    if not UUID_PATTERN.fullmatch(value):
         raise SyncStoreError("Not a photo ID")
     return value.upper()
 

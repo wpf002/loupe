@@ -20,6 +20,7 @@ const app = buildApp({
   signupAllowlist: config.signupAllowlist,
   sessionDays: config.sessionDays,
   trustedProxyHops: config.trustedProxyHops,
+  webProxyKey: config.webProxyKey,
 });
 
 async function shutdown(signal: string): Promise<void> {

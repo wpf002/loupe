@@ -517,9 +517,43 @@ async function loadState(setup) {
   } catch (error) {
     who.replaceChildren(h("span", { text: "Offline" }));
   }
-  if ((setup.mode === "app" || setup.mode === "hosted") && setup.account) {
+  if (setup.mode === "hosted" && setup.account) {
+    who.append(accountMenu(setup.account.email));
+  } else if (setup.mode === "app" && setup.account) {
     who.append(h("span", { text: setup.account.email }), button("Sign Out", signOut));
   }
+}
+
+/* Hosted account menu: sign out here, sign out everywhere, delete the account and its photos. */
+function accountMenu(email) {
+  const password = h("input", {
+    id: "delete-password", name: "password", type: "password", autocomplete: "current-password", required: true,
+  });
+  const remove = h("form", { class: "delete", onsubmit: deleteAccount },
+    h("label", { class: "label", for: "delete-password", text: "Password to delete your account and synced photos" }),
+    password,
+    h("button", { class: "button danger", type: "submit" }, "Delete Account"));
+  return h("details", { class: "account" },
+    h("summary", { text: email }),
+    h("div", { class: "card menu" },
+      button("Sign Out", signOut),
+      button("Sign Out Everywhere", signOutEverywhere),
+      remove));
+}
+
+async function signOutEverywhere(event) {
+  const menu = event.currentTarget.closest(".menu");
+  const done = await busy(event.currentTarget, menu, () => api("POST", "/auth/sign-out-everywhere"));
+  if (done) location.assign("/login");
+}
+
+async function deleteAccount(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const control = form.querySelector("button");
+  const password = form.elements.password.value;
+  const done = await busy(control, form, () => api("POST", "/auth/delete-account", { password }));
+  if (done) location.assign("/login");
 }
 
 async function signOut(event) {

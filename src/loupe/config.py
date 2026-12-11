@@ -22,7 +22,7 @@ class ConfigError(Exception):
 
 def _validate_uuid(value: str) -> str:
     normalized = value.strip().upper()
-    if not PHOTOS_UUID_PATTERN.match(normalized):
+    if not PHOTOS_UUID_PATTERN.fullmatch(normalized):
         raise ValueError(f"not a Photos UUID: {value!r}")
     return normalized
 

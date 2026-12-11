@@ -93,3 +93,20 @@ def test_import_rejects_a_file_that_is_not_sqlite(tmp_path: Path) -> None:
     upload.write_bytes(gzip.compress(b"not a database"))
     with pytest.raises(SyncIndexError):
         import_index(tmp_path / "live.sqlite", upload, tmp_path / "previews")
+
+
+@pytest.mark.parametrize(
+    "bad_uuid",
+    ["../../other-account/data/previews/" + UUID_A, UUID_A.lower(), UUID_A + "\n", UUID_A + "/x", "", 7],
+)
+def test_import_rejects_an_item_uuid_that_is_not_a_photo_id(tmp_path: Path, bad_uuid) -> None:
+    upload = tmp_path / "upload.sqlite"
+    export_index(_mac_index(tmp_path), upload)
+    connection = sqlite3.connect(upload)
+    connection.execute("UPDATE items SET uuid = ? WHERE uuid = ?", (bad_uuid, UUID_B))
+    connection.commit()
+    connection.close()
+    live = tmp_path / "live.sqlite"
+    with pytest.raises(SyncIndexError, match="bad photo ID"):
+        import_index(live, upload, tmp_path / "previews")
+    assert _rows(live, "SELECT COUNT(*) FROM items") == [(0,)]
