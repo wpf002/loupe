@@ -85,6 +85,7 @@ def _server_message(body: bytes) -> str | None:
 HTTP_UNAUTHORIZED = 401
 STATUS_MESSAGES = {
     HTTP_UNAUTHORIZED: "Wrong email or password",
+    403: "Sign-up is closed for this email",
     409: "An account with that email already exists",
     429: "Too many tries. Wait a minute and try again.",
 }

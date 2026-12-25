@@ -11,6 +11,8 @@ export type Store = {
   findSession(tokenHash: string): Promise<SessionRecord | null>;
   deleteSession(tokenHash: string): Promise<void>;
   monthTokens(accountId: string, month: string): Promise<number>;
+  /** Tokens used by every account this month, for the server-wide cap. */
+  totalMonthTokens(month: string): Promise<number>;
   addTokens(accountId: string, month: string, input: number, output: number): Promise<void>;
 };
 
@@ -57,6 +59,13 @@ export function prismaStore(prisma: PrismaClient): Store {
     async monthTokens(accountId, month) {
       const usage = await prisma.usage.findUnique({ where: { accountId_month: { accountId, month } } });
       return usage === null ? 0 : usage.inputTokens + usage.outputTokens;
+    },
+    async totalMonthTokens(month) {
+      const totals = await prisma.usage.aggregate({
+        where: { month },
+        _sum: { inputTokens: true, outputTokens: true },
+      });
+      return (totals._sum.inputTokens ?? 0) + (totals._sum.outputTokens ?? 0);
     },
     async addTokens(accountId, month, input, output) {
       await prisma.usage.upsert({

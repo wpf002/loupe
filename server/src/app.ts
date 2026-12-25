@@ -19,6 +19,10 @@ export type AppDeps = {
   claude: ClaudeGateway;
   hasher: PasswordHasher;
   monthlyTokenCap: number;
+  /** Tokens all accounts together may use per month. Stops runaway spend on the one API key. */
+  globalMonthlyTokenCap: number;
+  /** Lowercased emails allowed to create an account. Empty means sign-up is closed. */
+  signupAllowlist: readonly string[];
   sessionDays: number;
   /** Proxy hops in front of the server. Railway's edge is 1. Request IPs key the rate limits. */
   trustedProxyHops?: number;
@@ -46,6 +50,7 @@ function bearerToken(request: FastifyRequest): string | null {
 export function buildApp(deps: AppDeps): FastifyInstance {
   const now = deps.now ?? (() => new Date());
   const proxyHops = deps.trustedProxyHops ?? 0;
+  const signupAllowed = new Set(deps.signupAllowlist.map((email) => email.trim().toLowerCase()));
   const app = Fastify({
     bodyLimit: DEFAULT_BODY_LIMIT_BYTES,
     // Trust only the nearest proxies, so a client can't spoof its IP with its own X-Forwarded-For.
@@ -101,6 +106,11 @@ export function buildApp(deps: AppDeps): FastifyInstance {
       if (!parsed.success) {
         return apiError(reply, 400, "invalid_request_error", `Email and a password of ${MIN_PASSWORD_LENGTH}+ characters`);
       }
+      if (!signupAllowed.has(parsed.data.email)) {
+        // Every account spends on the server's one Anthropic key, so only listed emails may sign up.
+        request.log.info("sign-up refused");
+        return apiError(reply, 403, "permission_error", "Sign-up is closed");
+      }
       const passwordHash = await deps.hasher.hash(parsed.data.password);
       const accountId = await deps.store.createAccount(parsed.data.email, passwordHash);
       if (accountId === null) {
@@ -147,6 +157,11 @@ export function buildApp(deps: AppDeps): FastifyInstance {
       const month = monthKey(now());
       const used = await deps.store.monthTokens(session.accountId, month);
       if (used >= deps.monthlyTokenCap) {
+        reply.header("x-should-retry", "false");
+        return apiError(reply, 429, "rate_limit_error", "Monthly limit reached");
+      }
+      if ((await deps.store.totalMonthTokens(month)) >= deps.globalMonthlyTokenCap) {
+        request.log.warn({ month }, "server-wide monthly token cap reached");
         reply.header("x-should-retry", "false");
         return apiError(reply, 429, "rate_limit_error", "Monthly limit reached");
       }

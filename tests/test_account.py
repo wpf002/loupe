@@ -76,6 +76,9 @@ def test_sign_in_errors_are_readable(server: FakeServer, session: Session) -> No
     server.reply("POST", "/v1/accounts", 409, _error("taken"))
     with pytest.raises(AccountError, match="already exists"):
         session.create_account("a@example.test", "long enough password")
+    server.reply("POST", "/v1/accounts", 403, _error("Sign-up is closed"))
+    with pytest.raises(AccountError, match="Sign-up is closed"):
+        session.create_account("a@example.test", "long enough password")
     server.reply("POST", "/v1/accounts", 400, _error("email: invalid email"))
     with pytest.raises(AccountError, match="invalid email"):
         session.create_account("nope", "long enough password")

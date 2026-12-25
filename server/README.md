@@ -6,11 +6,11 @@ here only. Request and response bodies are never stored or logged.
 | Route | Auth | Purpose |
 |---|---|---|
 | `GET /health` | none | Database check |
-| `POST /v1/accounts` | none | Create account, returns a session token |
+| `POST /v1/accounts` | none | Create account for an email in `SIGNUP_ALLOWLIST`, returns a session token |
 | `POST /v1/sessions` | none | Sign in, returns a session token |
 | `DELETE /v1/sessions` | bearer | Sign out |
 | `GET /v1/me` | bearer | Email and this month's token use |
-| `POST /v1/messages` | bearer | Claude proxy: model allowlist, `max_tokens` cap, monthly token cap |
+| `POST /v1/messages` | bearer | Claude proxy: model allowlist, `max_tokens` cap, no tools or MCP servers, per-account and server-wide monthly token caps |
 
 ## Run Locally
 

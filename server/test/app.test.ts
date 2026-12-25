@@ -15,6 +15,8 @@ const prisma = new PrismaClient({ adapter: new PrismaPg({ connectionString: TEST
 const NOW = new Date("2026-11-12T12:00:00Z");
 const PASSWORD = "correct horse battery";
 const CAP = 1_000;
+const GLOBAL_CAP = 1_200;
+const ALLOWLIST = ["owner@example.test", "second@example.test"];
 
 type FakeClaude = ClaudeGateway & { calls: ProxyRequest[]; failWith: ClaudeError | null };
 
@@ -68,6 +70,8 @@ beforeEach(async () => {
     claude,
     hasher: argon2Hasher,
     monthlyTokenCap: CAP,
+    globalMonthlyTokenCap: GLOBAL_CAP,
+    signupAllowlist: ALLOWLIST,
     sessionDays: 90,
     now: () => NOW,
     logger: false,
@@ -97,6 +101,45 @@ describe("accounts and sessions", () => {
       payload: { email: "owner@example.test", password: PASSWORD },
     });
     expect(again.statusCode).toBe(409);
+  });
+
+  it("refuses sign-up for an email that isn't on the allowlist", async () => {
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/accounts",
+      payload: { email: "stranger@example.test", password: PASSWORD },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json().error.type).toBe("permission_error");
+    expect(await prisma.account.count()).toBe(0);
+  });
+
+  it("closes sign-up when the allowlist is empty but still signs existing accounts in", async () => {
+    await signUp();
+    const closed = buildApp({
+      store: prismaStore(prisma),
+      claude,
+      hasher: argon2Hasher,
+      monthlyTokenCap: CAP,
+      globalMonthlyTokenCap: GLOBAL_CAP,
+      signupAllowlist: [],
+      sessionDays: 90,
+      now: () => NOW,
+      logger: false,
+    });
+    const signUpAttempt = await closed.inject({
+      method: "POST",
+      url: "/v1/accounts",
+      payload: { email: "second@example.test", password: PASSWORD },
+    });
+    expect(signUpAttempt.statusCode).toBe(403);
+    const signIn = await closed.inject({
+      method: "POST",
+      url: "/v1/sessions",
+      payload: { email: "owner@example.test", password: PASSWORD },
+    });
+    expect(signIn.statusCode).toBe(201);
+    await closed.close();
   });
 
   it("refuses a short password", async () => {
@@ -175,6 +218,13 @@ describe("messages proxy", () => {
     ["max_tokens over the cap", validMessage({ max_tokens: 64_000 })],
     ["streaming", validMessage({ stream: true })],
     ["no messages", validMessage({ messages: [] })],
+    ["server tools", validMessage({ tools: [{ type: "web_search_20250305", name: "web_search" }] })],
+    ["tool_choice", validMessage({ tool_choice: { type: "any" } })],
+    ["remote MCP servers", validMessage({ mcp_servers: [{ type: "url", url: "https://example.test/mcp", name: "x" }] })],
+    ["a container", validMessage({ container: "container_123" })],
+    ["a service tier", validMessage({ service_tier: "auto" })],
+    ["fast pricing", validMessage({ speed: "fast" })],
+    ["a fallback list naming another model", validMessage({ fallbacks: [{ model: "claude-other" }] })],
   ])("rejects %s", async (_label, payload) => {
     const token = await signUp();
     const response = await app.inject({ method: "POST", url: "/v1/messages", headers: bearer(token), payload });
@@ -205,6 +255,32 @@ describe("messages proxy", () => {
     expect(claude.calls).toHaveLength(2);
   });
 
+  it("forwards the default fallbacks Loupe sends", async () => {
+    const token = await signUp();
+    const response = await app.inject({
+      method: "POST",
+      url: "/v1/messages",
+      headers: { ...bearer(token), "anthropic-beta": "server-side-fallback-2026-07-01" },
+      payload: validMessage({ fallbacks: "default", system: "Sort photos", output_format: { type: "json_schema" } }),
+    });
+    expect(response.statusCode).toBe(200);
+    expect(claude.calls[0]?.body.fallbacks).toBe("default");
+  });
+
+  it("stops every account at the server-wide monthly cap", async () => {
+    const first = bearer(await signUp());
+    const second = bearer(await signUp("second@example.test"));
+    for (let call = 0; call < 2; call += 1) {
+      expect((await app.inject({ method: "POST", url: "/v1/messages", headers: first, payload: validMessage() })).statusCode).toBe(200);
+    }
+    // 1,000 of the 1,200 server-wide tokens are used; one more call takes the total to 1,500.
+    expect((await app.inject({ method: "POST", url: "/v1/messages", headers: second, payload: validMessage() })).statusCode).toBe(200);
+    const capped = await app.inject({ method: "POST", url: "/v1/messages", headers: second, payload: validMessage() });
+    expect(capped.statusCode).toBe(429);
+    expect(capped.headers["x-should-retry"]).toBe("false");
+    expect(claude.calls).toHaveLength(3);
+  });
+
   it("passes the Claude status through without the body", async () => {
     const token = await signUp();
     claude.failWith = new ClaudeError(529, "overloaded_error");
@@ -225,7 +301,15 @@ describe("health and config", () => {
     const config = loadConfig({ DATABASE_URL: "postgresql://localhost/loupe", ANTHROPIC_API_KEY: "test" });
     expect(config.port).toBe(8080);
     expect(config.monthlyTokenCap).toBe(3_000_000);
+    expect(config.globalMonthlyTokenCap).toBe(10_000_000);
+    expect(config.signupAllowlist).toEqual([]);
     expect(config.trustedProxyHops).toBe(0);
+    const listed = loadConfig({
+      DATABASE_URL: "postgresql://localhost/loupe",
+      ANTHROPIC_API_KEY: "test",
+      SIGNUP_ALLOWLIST: " Owner@Example.test, ,second@example.test ",
+    });
+    expect(listed.signupAllowlist).toEqual(["owner@example.test", "second@example.test"]);
   });
 
   it("rate limits each client IP behind one proxy hop", async () => {
@@ -234,6 +318,8 @@ describe("health and config", () => {
       claude,
       hasher: argon2Hasher,
       monthlyTokenCap: CAP,
+      globalMonthlyTokenCap: GLOBAL_CAP,
+      signupAllowlist: ALLOWLIST,
       sessionDays: 90,
       trustedProxyHops: 1,
       now: () => NOW,
