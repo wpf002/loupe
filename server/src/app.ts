@@ -1,3 +1,5 @@
+import { createHash, timingSafeEqual } from "node:crypto";
+import { isIP } from "node:net";
 import rateLimit from "@fastify/rate-limit";
 import Fastify, { type FastifyError, type FastifyInstance, type FastifyReply, type FastifyRequest } from "fastify";
 import { z } from "zod";
@@ -26,9 +28,24 @@ export type AppDeps = {
   sessionDays: number;
   /** Proxy hops in front of the server. Railway's edge is 1. Request IPs key the rate limits. */
   trustedProxyHops?: number;
+  /** Shared with loupe-web, which then names each browser's IP so auth limits are per person. */
+  webProxyKey?: string;
   now?: () => Date;
   logger?: boolean;
 };
+
+const WEB_PROXY_KEY_HEADER = "x-loupe-proxy-key";
+const WEB_CLIENT_IP_HEADER = "x-loupe-client-ip";
+
+const passwordSchema = z.object({ password: z.string().min(1).max(MAX_PASSWORD_LENGTH) });
+
+function digest(value: string): Buffer {
+  return createHash("sha256").update(value).digest();
+}
+
+function singleHeader(value: string | string[] | undefined): string | null {
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
 
 const credentialsSchema = z.object({
   email: z.email().max(320).transform((email) => email.trim().toLowerCase()),
@@ -50,6 +67,18 @@ function bearerToken(request: FastifyRequest): string | null {
 export function buildApp(deps: AppDeps): FastifyInstance {
   const now = deps.now ?? (() => new Date());
   const proxyHops = deps.trustedProxyHops ?? 0;
+  const webProxyDigest = deps.webProxyKey === undefined ? null : digest(deps.webProxyKey);
+
+  /** The browser's IP when loupe-web vouches for it with the shared key, else the caller's IP. */
+  function rateLimitKey(request: FastifyRequest): string {
+    const key = singleHeader(request.headers[WEB_PROXY_KEY_HEADER]);
+    const client = singleHeader(request.headers[WEB_CLIENT_IP_HEADER]);
+    if (webProxyDigest !== null && key !== null && client !== null && isIP(client) !== 0) {
+      if (timingSafeEqual(digest(key), webProxyDigest)) return `web:${client}`;
+    }
+    return request.ip;
+  }
+
   const signupAllowed = new Set(deps.signupAllowlist.map((email) => email.trim().toLowerCase()));
   const app = Fastify({
     bodyLimit: DEFAULT_BODY_LIMIT_BYTES,
@@ -84,7 +113,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     return session;
   }
 
-  app.register(rateLimit, { max: GLOBAL_RATE_PER_MINUTE, timeWindow: "1 minute" });
+  app.register(rateLimit, { max: GLOBAL_RATE_PER_MINUTE, timeWindow: "1 minute", keyGenerator: rateLimitKey });
 
   app.setErrorHandler((error: FastifyError, request, reply) => {
     const status = typeof error.statusCode === "number" ? error.statusCode : 500;
@@ -137,6 +166,27 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     routes.delete("/v1/sessions", async (request, reply) => {
       const token = bearerToken(request);
       if (token !== null) await deps.store.deleteSession(hashSessionToken(token));
+      return reply.code(204).send();
+    });
+
+    routes.delete("/v1/sessions/all", authLimit, async (request, reply) => {
+      const session = await authenticate(request);
+      if (session === null) return apiError(reply, 401, "authentication_error", "Sign in again");
+      await deps.store.deleteAccountSessions(session.accountId);
+      request.log.info({ accountId: session.accountId }, "signed out everywhere");
+      return reply.code(204).send();
+    });
+
+    routes.delete("/v1/accounts", authLimit, async (request, reply) => {
+      const session = await authenticate(request);
+      if (session === null) return apiError(reply, 401, "authentication_error", "Sign in again");
+      const parsed = passwordSchema.safeParse(request.body);
+      const account = await deps.store.findAccount(session.email);
+      const valid =
+        parsed.success && account !== null && (await deps.hasher.verify(account.passwordHash, parsed.data.password));
+      if (!valid) return apiError(reply, 403, "permission_error", "Wrong password");
+      await deps.store.deleteAccount(session.accountId);
+      request.log.info({ accountId: session.accountId }, "account deleted");
       return reply.code(204).send();
     });
 

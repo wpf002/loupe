@@ -9,6 +9,7 @@ Hooks, weeks and emails already on the server are kept, since the web app makes 
 import sqlite3
 from pathlib import Path
 
+from loupe.config import PHOTOS_UUID_PATTERN
 from loupe.index import MIGRATIONS, connect
 
 INTEGRITY_OK = "ok"
@@ -128,6 +129,10 @@ def _check_upload(connection: sqlite3.Connection, schema: str) -> None:
     missing = [name for name in REQUIRED_TABLES if name not in found]
     if missing:
         raise SyncIndexError("The uploaded library is missing tables")
+    # Each item UUID becomes part of a file path on the server, so it has to be a plain Photos UUID.
+    for (uuid,) in connection.execute(f"SELECT uuid FROM {source}.items"):  # noqa: S608
+        if not isinstance(uuid, str) or not PHOTOS_UUID_PATTERN.fullmatch(uuid):
+            raise SyncIndexError("The uploaded library has an item with a bad photo ID")
 
 
 def export_index(source_path: Path, target_path: Path) -> int:

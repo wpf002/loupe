@@ -91,13 +91,37 @@ STATUS_MESSAGES = {
 }
 
 
+PROXY_KEY_HEADER = "X-Loupe-Proxy-Key"
+CLIENT_IP_HEADER = "X-Loupe-Client-IP"
+
+
 class AccountClient:
-    def __init__(self, server_url: str, transport: Transport = urllib_transport) -> None:
+    def __init__(
+        self,
+        server_url: str,
+        transport: Transport = urllib_transport,
+        proxy_key: str | None = None,
+    ) -> None:
         self.server_url = validate_server_url(server_url)
         self._transport = transport
+        # loupe-web only: lets the server rate limit sign-ins per browser, not per loupe-web.
+        self._proxy_key = proxy_key
 
-    def _call(self, method: str, path: str, payload: dict | None, token: str | None) -> bytes:
-        headers = {"Accept": JSON_TYPE}
+    def _client_headers(self, client_ip: str | None) -> dict[str, str]:
+        if self._proxy_key is None or client_ip is None:
+            return {}
+        return {PROXY_KEY_HEADER: self._proxy_key, CLIENT_IP_HEADER: client_ip}
+
+    def _call(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None,
+        token: str | None,
+        extra_headers: dict[str, str] | None = None,
+        messages: dict[int, str] | None = None,
+    ) -> bytes:
+        headers = {"Accept": JSON_TYPE, **(extra_headers or {})}
         body = None
         if payload is not None:
             headers["Content-Type"] = JSON_TYPE
@@ -107,7 +131,7 @@ class AccountClient:
         reply = self._transport(method, self.server_url + path, body, headers)
         if 200 <= reply.status < 300:
             return reply.body
-        message = STATUS_MESSAGES.get(reply.status)
+        message = {**STATUS_MESSAGES, **(messages or {})}.get(reply.status)
         if message is None and reply.status == 400:
             message = _server_message(reply.body)
         raise AccountError(message or f"Loupe server returned HTTP {reply.status}", reply.status)
@@ -118,18 +142,33 @@ class AccountClient:
         except ValidationError as error:
             raise AccountError("Loupe server sent an unexpected reply") from error
 
-    def create_account(self, email: str, password: str) -> SignedIn:
+    def create_account(self, email: str, password: str, client_ip: str | None = None) -> SignedIn:
         if len(password) < MIN_PASSWORD_LENGTH:
             raise AccountError(f"Use at least {MIN_PASSWORD_LENGTH} characters")
-        body = self._call("POST", "/v1/accounts", {"email": email, "password": password}, None)
+        payload = {"email": email, "password": password}
+        body = self._call("POST", "/v1/accounts", payload, None, self._client_headers(client_ip))
         return self._signed_in(body)
 
-    def sign_in(self, email: str, password: str) -> SignedIn:
-        body = self._call("POST", "/v1/sessions", {"email": email, "password": password}, None)
+    def sign_in(self, email: str, password: str, client_ip: str | None = None) -> SignedIn:
+        payload = {"email": email, "password": password}
+        body = self._call("POST", "/v1/sessions", payload, None, self._client_headers(client_ip))
         return self._signed_in(body)
 
     def sign_out(self, token: str) -> None:
         self._call("DELETE", "/v1/sessions", None, token)
+
+    def sign_out_everywhere(self, token: str, client_ip: str | None = None) -> None:
+        self._call("DELETE", "/v1/sessions/all", None, token, self._client_headers(client_ip))
+
+    def delete_account(self, token: str, password: str, client_ip: str | None = None) -> None:
+        self._call(
+            "DELETE",
+            "/v1/accounts",
+            {"password": password},
+            token,
+            self._client_headers(client_ip),
+            {403: "Wrong password"},
+        )
 
     def usage(self, token: str) -> Usage:
         body = self._call("GET", "/v1/me", None, token)

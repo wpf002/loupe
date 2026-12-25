@@ -179,6 +179,33 @@ describe("accounts and sessions", () => {
     expect((await app.inject({ method: "GET", url: "/v1/me", headers: bearer(token) })).statusCode).toBe(401);
   });
 
+  it("signs out everywhere", async () => {
+    const first = await signUp();
+    const second = (
+      await app.inject({ method: "POST", url: "/v1/sessions", payload: { email: "owner@example.test", password: PASSWORD } })
+    ).json<{ token: string }>().token;
+    expect((await app.inject({ method: "DELETE", url: "/v1/sessions/all", headers: bearer(first) })).statusCode).toBe(204);
+    expect((await app.inject({ method: "GET", url: "/v1/me", headers: bearer(first) })).statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url: "/v1/me", headers: bearer(second) })).statusCode).toBe(401);
+  });
+
+  it("deletes an account only with its password", async () => {
+    const token = await signUp();
+    const wrong = await app.inject({
+      method: "DELETE",
+      url: "/v1/accounts",
+      headers: bearer(token),
+      payload: { password: "not the password" },
+    });
+    expect(wrong.statusCode).toBe(403);
+    expect(await prisma.account.count()).toBe(1);
+    const right = await app.inject({ method: "DELETE", url: "/v1/accounts", headers: bearer(token), payload: { password: PASSWORD } });
+    expect(right.statusCode).toBe(204);
+    expect(await prisma.account.count()).toBe(0);
+    expect(await prisma.session.count()).toBe(0);
+    expect((await app.inject({ method: "DELETE", url: "/v1/accounts", payload: { password: PASSWORD } })).statusCode).toBe(401);
+  });
+
   it("rejects an expired session", async () => {
     const token = await signUp();
     await prisma.session.updateMany({ data: { expiresAt: new Date("2026-11-01T00:00:00Z") } });
@@ -304,6 +331,11 @@ describe("health and config", () => {
     expect(config.globalMonthlyTokenCap).toBe(10_000_000);
     expect(config.signupAllowlist).toEqual([]);
     expect(config.trustedProxyHops).toBe(0);
+    expect(config.sessionDays).toBe(30);
+    expect(config.webProxyKey).toBeUndefined();
+    expect(() =>
+      loadConfig({ DATABASE_URL: "postgresql://localhost/loupe", ANTHROPIC_API_KEY: "test", WEB_PROXY_KEY: "short" }),
+    ).toThrow(/WEB_PROXY_KEY/);
     const listed = loadConfig({
       DATABASE_URL: "postgresql://localhost/loupe",
       ANTHROPIC_API_KEY: "test",
@@ -340,5 +372,58 @@ describe("health and config", () => {
     expect(statuses.at(-1)).toBe(429);
     expect((await signIn("203.0.113.8")).statusCode).not.toBe(429);
     await proxied.close();
+  });
+});
+
+describe("loupe-web client IPs", () => {
+  const KEY = "k".repeat(40);
+
+  async function attempts(proxied: FastifyInstance, headers: Record<string, string>): Promise<number> {
+    const response = await proxied.inject({
+      method: "POST",
+      url: "/v1/sessions",
+      remoteAddress: "10.0.0.9",
+      headers,
+      payload: { email: "nobody@example.test", password: "short" },
+    });
+    return response.statusCode;
+  }
+
+  function webApp(webProxyKey?: string): FastifyInstance {
+    return buildApp({
+      store: prismaStore(prisma),
+      claude,
+      hasher: argon2Hasher,
+      monthlyTokenCap: CAP,
+      globalMonthlyTokenCap: GLOBAL_CAP,
+      signupAllowlist: ALLOWLIST,
+      sessionDays: 90,
+      ...(webProxyKey === undefined ? {} : { webProxyKey }),
+      now: () => NOW,
+      logger: false,
+    });
+  }
+
+  it("limits each browser separately when loupe-web sends the shared key", async () => {
+    const proxied = webApp(KEY);
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt <= AUTH_ATTEMPTS_PER_MINUTE; attempt++) {
+      statuses.push(await attempts(proxied, { "x-loupe-proxy-key": KEY, "x-loupe-client-ip": "203.0.113.7" }));
+    }
+    expect(statuses.at(-1)).toBe(429);
+    expect(await attempts(proxied, { "x-loupe-proxy-key": KEY, "x-loupe-client-ip": "203.0.113.8" })).not.toBe(429);
+    await proxied.close();
+  });
+
+  it("ignores a client IP sent with a wrong key or no key configured", async () => {
+    for (const proxied of [webApp(KEY), webApp()]) {
+      const statuses: number[] = [];
+      for (let attempt = 0; attempt <= AUTH_ATTEMPTS_PER_MINUTE; attempt++) {
+        const client = `203.0.113.${attempt + 1}`;
+        statuses.push(await attempts(proxied, { "x-loupe-proxy-key": "w".repeat(40), "x-loupe-client-ip": client }));
+      }
+      expect(statuses.at(-1)).toBe(429);
+      await proxied.close();
+    }
   });
 });

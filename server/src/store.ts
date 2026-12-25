@@ -10,6 +10,10 @@ export type Store = {
   createSession(tokenHash: string, accountId: string, expiresAt: Date): Promise<void>;
   findSession(tokenHash: string): Promise<SessionRecord | null>;
   deleteSession(tokenHash: string): Promise<void>;
+  /** Signs the account out everywhere. */
+  deleteAccountSessions(accountId: string): Promise<void>;
+  /** Removes the account with its sessions and usage. */
+  deleteAccount(accountId: string): Promise<void>;
   monthTokens(accountId: string, month: string): Promise<number>;
   /** Tokens used by every account this month, for the server-wide cap. */
   totalMonthTokens(month: string): Promise<number>;
@@ -55,6 +59,12 @@ export function prismaStore(prisma: PrismaClient): Store {
     },
     async deleteSession(tokenHash) {
       await prisma.session.deleteMany({ where: { tokenHash } });
+    },
+    async deleteAccountSessions(accountId) {
+      await prisma.session.deleteMany({ where: { accountId } });
+    },
+    async deleteAccount(accountId) {
+      await prisma.account.deleteMany({ where: { id: accountId } });
     },
     async monthTokens(accountId, month) {
       const usage = await prisma.usage.findUnique({ where: { accountId_month: { accountId, month } } });

@@ -3,7 +3,8 @@ import { z } from "zod";
 const DEFAULT_PORT = 8080;
 const DEFAULT_MONTHLY_TOKEN_CAP = 3_000_000;
 const DEFAULT_GLOBAL_MONTHLY_TOKEN_CAP = 10_000_000;
-const DEFAULT_SESSION_DAYS = 90;
+const DEFAULT_SESSION_DAYS = 30;
+const MIN_PROXY_KEY_LENGTH = 32;
 const MAX_PROXY_HOPS = 5;
 
 const configSchema = z.object({
@@ -17,6 +18,8 @@ const configSchema = z.object({
   SIGNUP_ALLOWLIST: z.string().default(""),
   SESSION_DAYS: z.coerce.number().int().positive().max(365).default(DEFAULT_SESSION_DAYS),
   TRUSTED_PROXY_HOPS: z.coerce.number().int().min(0).max(MAX_PROXY_HOPS).default(0),
+  // Shared with loupe-web. With it, loupe-web can pass each browser's IP so sign-in limits are per person.
+  WEB_PROXY_KEY: z.preprocess((value) => (value === "" ? undefined : value), z.string().min(MIN_PROXY_KEY_LENGTH).optional()),
 });
 
 export type Config = {
@@ -29,6 +32,7 @@ export type Config = {
   signupAllowlist: string[];
   sessionDays: number;
   trustedProxyHops: number;
+  webProxyKey: string | undefined;
 };
 
 /** Splits a comma-separated email list, lowercased, blanks dropped. */
@@ -57,5 +61,6 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
     signupAllowlist: parseEmailList(values.SIGNUP_ALLOWLIST),
     sessionDays: values.SESSION_DAYS,
     trustedProxyHops: values.TRUSTED_PROXY_HOPS,
+    webProxyKey: values.WEB_PROXY_KEY,
   };
 }

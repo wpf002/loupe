@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import secrets
+import shutil
 import threading
 import time
 from collections import OrderedDict
@@ -30,7 +31,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 from PIL import Image
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, SecretStr, ValidationError, field_validator
 
 from loupe.account import AccountClient, AccountError, SignedIn, validate_server_url
 from loupe.brand import BrandProfile
@@ -51,7 +52,7 @@ from loupe.server import (
     public_hostname,
 )
 from loupe.settings import DEFAULT_ALBUM_FOLDER, Settings
-from loupe.sorting import Sorter, SortError
+from loupe.sorting import RUNNING, Sorter, SortError
 from loupe.studio import NO_BRAND, Studio, StudioError, claude_client, search_planner
 from loupe.sync_index import SyncIndexError, import_index
 from loupe.sync_phone import PhoneSyncError, import_phone_items
@@ -74,7 +75,8 @@ from loupe.sync_store import (
 
 COOKIE_NAME = "__Host-loupe"
 COOKIE_MAX_AGE_SECONDS = 30 * 24 * 3600
-SESSION_CACHE_SECONDS = 60
+# Short, so a sign-out everywhere or a deleted account stops working here within seconds.
+SESSION_CACHE_SECONDS = 15
 SESSION_CACHE_SIZE = 4096
 SIGN_IN_WINDOW_SECONDS = 15 * 60
 SIGN_IN_ATTEMPTS = 10
@@ -100,6 +102,12 @@ MAX_PHONE_JSON = 256 * 1024 * 1024
 logger = logging.getLogger("loupe.hosted")
 
 
+GIB = 1024**3
+MIN_PROXY_KEY_LENGTH = 32
+DEFAULT_MIN_FREE_GB = 2
+USAGE_REFRESH_SECONDS = 300
+
+
 class HostedConfig(BaseModel):
     """Read from the environment at startup. A bad value stops the service."""
 
@@ -107,6 +115,19 @@ class HostedConfig(BaseModel):
     server_url: str
     public_host: str
     port: int = Field(ge=1, le=65535)
+    # Same value as WEB_PROXY_KEY on loupe-server. Lets it rate limit sign-ins per browser.
+    proxy_key: SecretStr | None = None
+    # Most an account may keep on the volume. None means no per-account limit.
+    account_quota_gb: float | None = Field(default=None, gt=0)
+    # Uploads stop when the volume has less than this free, so one account can't fill it.
+    min_free_gb: float = Field(default=DEFAULT_MIN_FREE_GB, ge=0)
+
+    @field_validator("proxy_key")
+    @classmethod
+    def _proxy_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None and len(value.get_secret_value()) < MIN_PROXY_KEY_LENGTH:
+            raise ValueError(f"LOUPE_WEB_PROXY_KEY needs {MIN_PROXY_KEY_LENGTH}+ characters")
+        return value
 
     @field_validator("server_url")
     @classmethod
@@ -128,6 +149,9 @@ class HostedConfig(BaseModel):
             server_url=env.get("LOUPE_SERVER_URL", ""),
             public_host=env.get("LOUPE_PUBLIC_HOST") or env.get("RAILWAY_PUBLIC_DOMAIN", ""),
             port=int(env.get("PORT", "8080")),
+            proxy_key=env.get("LOUPE_WEB_PROXY_KEY") or None,
+            account_quota_gb=env.get("LOUPE_ACCOUNT_QUOTA_GB") or None,
+            min_free_gb=env.get("LOUPE_MIN_FREE_GB") or DEFAULT_MIN_FREE_GB,
         )
 
     @property
@@ -299,6 +323,11 @@ class Tenant:
                 self._app = self._build()
             return self._app
 
+    def sorting(self) -> bool:
+        with self._app_lock:
+            app = self._app
+        return app is not None and app.sorter is not None and app.sorter.progress().stage in RUNNING
+
     def invalidate(self) -> None:
         with self._app_lock:
             self._app = None
@@ -346,6 +375,67 @@ class Tenants:
                 self._tenants[key] = tenant
             return tenant
 
+    def remove(self, email: str) -> None:
+        """Drops the account's folder: index, previews, vectors, model, config and fonts."""
+        key = account_key(email)
+        with self._lock:
+            tenant = self._tenants.get(key)
+            if tenant is not None and tenant.sorting():
+                raise HttpError(HTTPStatus.CONFLICT, "Wait for the sort to finish, then try again")
+            self._tenants.pop(key, None)
+            folder = self._root / key
+            if folder.is_dir():
+                shutil.rmtree(folder)
+
+
+class SpaceGuard:
+    """Refuses uploads that would leave the volume nearly full or put an account over quota."""
+
+    def __init__(
+        self,
+        root: Path,
+        quota_bytes: int | None,
+        min_free_bytes: int,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._root = root
+        self._quota = quota_bytes
+        self._min_free = min_free_bytes
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._usage: dict[Path, tuple[int, float]] = {}
+
+    def _used(self, folder: Path) -> int:
+        now = self._clock()
+        with self._lock:
+            cached = self._usage.get(folder)
+            if cached is not None and cached[1] > now:
+                return cached[0]
+        total = 0
+        for path in folder.rglob("*") if folder.is_dir() else ():
+            try:
+                if path.is_file() and not path.is_symlink():
+                    total += path.stat().st_size
+            except OSError:
+                continue
+        with self._lock:
+            self._usage[folder] = (total, now + USAGE_REFRESH_SECONDS)
+        return total
+
+    def added(self, folder: Path, size: int) -> None:
+        with self._lock:
+            cached = self._usage.get(folder)
+            if cached is not None:
+                self._usage[folder] = (cached[0] + size, cached[1])
+
+    def check(self, folder: Path, incoming: int) -> None:
+        if shutil.disk_usage(self._root).free - incoming < self._min_free:
+            logger.warning("upload refused: volume nearly full")
+            raise HttpError(HTTPStatus.INSUFFICIENT_STORAGE, "The server is out of space")
+        if self._quota is not None and self._used(folder) + incoming > self._quota:
+            logger.info("upload refused: account over quota")
+            raise HttpError(HTTPStatus.INSUFFICIENT_STORAGE, "Your account is out of space")
+
 
 class SessionGate:
     """Checks a session token with the Loupe server. Results are cached briefly by hash."""
@@ -386,6 +476,12 @@ class SessionGate:
     def forget(self, token: str) -> None:
         with self._lock:
             self._cache.pop(self._key(token), None)
+
+    def forget_email(self, email: str) -> None:
+        """Drops every cached session of an account, after it signs out everywhere or is deleted."""
+        with self._lock:
+            for key in [key for key, (cached, _) in self._cache.items() if cached == email]:
+                del self._cache[key]
 
 
 class SignInLimiter:
@@ -443,6 +539,7 @@ class Service:
     gate: SessionGate
     tenants: Tenants
     limiter: SignInLimiter
+    space: SpaceGuard
 
 
 class HostedHandler(LoupeHandler):
@@ -484,6 +581,10 @@ class HostedHandler(LoupeHandler):
             return self._create_account()
         if path == "/auth/sign-out":
             return self._sign_out()
+        if path == "/auth/sign-out-everywhere":
+            return self._sign_out_everywhere()
+        if path == "/auth/delete-account":
+            return self._delete_account()
         return super()._post()
 
     def _dispatch(self, action: Callable[[], Reply], head: bool = False) -> None:
@@ -549,12 +650,13 @@ class HostedHandler(LoupeHandler):
     def _create_account(self) -> Reply:
         return self._start_session(self.service.accounts.create_account, "account created")
 
-    def _start_session(self, action: Callable[[str, str], SignedIn], event: str) -> Reply:
-        if not self.service.limiter.allow(self._client_address()):
+    def _start_session(self, action: Callable[..., SignedIn], event: str) -> Reply:
+        client = self._client_address()
+        if not self.service.limiter.allow(client):
             raise HttpError(HTTPStatus.TOO_MANY_REQUESTS, "Too many tries. Wait 15 minutes.")
         email, password = _credentials(self._json_body(None))
         try:
-            signed_in = action(email, password)
+            signed_in = action(email, password, client_ip=client)
         except AccountError as error:
             raise HttpError(_account_error_status(error.status), str(error)) from error
         logger.info(event)
@@ -572,12 +674,53 @@ class HostedHandler(LoupeHandler):
                     raise HttpError(HTTPStatus.BAD_GATEWAY, str(error)) from error
         return CookieReply({"ok": True}, cleared_cookie())
 
+    def _signed_in_email(self) -> tuple[str, str]:
+        token = self._cookie_token()
+        email = self.service.gate.email(token) if token is not None else None
+        if token is None or email is None:
+            raise HttpError(HTTPStatus.UNAUTHORIZED, SIGNED_OUT)
+        return token, email
+
+    def _sign_out_everywhere(self) -> Reply:
+        token, email = self._signed_in_email()
+        self._json_body(None)
+        try:
+            self.service.accounts.sign_out_everywhere(token, client_ip=self._client_address())
+        except AccountError as error:
+            raise HttpError(_account_error_status(error.status), str(error)) from error
+        self.service.gate.forget_email(email)
+        logger.info("signed out everywhere")
+        return CookieReply({"ok": True}, cleared_cookie())
+
+    def _delete_account(self) -> Reply:
+        client = self._client_address()
+        if not self.service.limiter.allow(client):
+            raise HttpError(HTTPStatus.TOO_MANY_REQUESTS, "Too many tries. Wait 15 minutes.")
+        token, email = self._signed_in_email()
+        password = self._json_body(None).get("password")
+        if not isinstance(password, str) or not password:
+            raise HttpError(HTTPStatus.BAD_REQUEST, "Enter your password")
+        if self.service.tenants.get(email).sorting():
+            raise HttpError(HTTPStatus.CONFLICT, "Wait for the sort to finish, then try again")
+        try:
+            self.service.accounts.delete_account(token, password, client_ip=client)
+        except AccountError as error:
+            raise HttpError(_account_error_status(error.status), str(error)) from error
+        self.service.gate.forget_email(email)
+        self.service.tenants.remove(email)
+        logger.info("account deleted")
+        return CookieReply({"ok": True}, cleared_cookie())
+
     # Sync API, called by Loupe.app with the account's bearer token ------------------
 
     def _sync(self) -> Reply:
         tenant = self._tenant_for(self._bearer_token())
         parts = urlsplit(self.path)
         route = (self.command, parts.path.removeprefix("/sync/v1/"))
+        if self.command in {"PUT", "POST"}:
+            incoming = self._declared_length()
+            self.service.space.check(tenant.root, incoming)
+            self.service.space.added(tenant.root, incoming)
         query = parse_qs(parts.query)
         try:
             return self._sync_route(tenant, route, query)
@@ -634,6 +777,12 @@ class HostedHandler(LoupeHandler):
             tenant.invalidate()
             return {"ok": True}
         raise HttpError(HTTPStatus.NOT_FOUND, "Not found")
+
+    def _declared_length(self) -> int:
+        try:
+            return max(0, int(self.headers.get("Content-Length", "0")))
+        except ValueError:
+            return 0
 
     def _raw_body(self, limit: int) -> bytes:
         length = self._content_length(limit)
@@ -747,13 +896,16 @@ def handler_for_service(service: Service) -> type[HostedHandler]:
 def build_service(
     config: HostedConfig, encoder: SharedEncoder, accounts: AccountClient | None = None
 ) -> Service:
-    client = accounts or AccountClient(config.server_url)
+    proxy_key = config.proxy_key.get_secret_value() if config.proxy_key is not None else None
+    client = accounts or AccountClient(config.server_url, proxy_key=proxy_key)
+    quota = None if config.account_quota_gb is None else int(config.account_quota_gb * GIB)
     return Service(
         config=config,
         accounts=client,
         gate=SessionGate(client),
         tenants=Tenants(config.root, config.server_url, encoder),
         limiter=SignInLimiter(),
+        space=SpaceGuard(config.root, quota, int(config.min_free_gb * GIB)),
     )
 
 
